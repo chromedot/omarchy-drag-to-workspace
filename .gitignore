@@ -1,0 +1,4 @@
+# Nothing here is built; keep only editor and OS cruft out.
+*~
+*.swp
+.DS_Store

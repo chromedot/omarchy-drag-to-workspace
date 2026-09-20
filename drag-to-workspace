@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+#
+# Pointer half of the drag-to-drop workspace widget.
+#
+# Hyprland grabs the pointer for the whole of a Super + left-mouse window drag,
+# so the bar never sees the cursor and cannot detect the drop itself. This
+# script is what watches the pointer instead. It is driven entirely by Hyprland
+# keybinds -- there is no daemon:
+#
+#   press                      -> start    (light up the pills, follow the pointer)
+#   release after moving       -> drop     (send the window to the pill under it)
+#   release without moving     -> cancel   (it was an ordinary click)
+#
+# Those three map onto Hyprland's plain, `drag` and `click` bind flags. See the
+# README for the bindings, and note that binds:drag_threshold must be non-zero
+# or the drag/click flags never fire at all.
+
+set -euo pipefail
+
+WIDGET="amorey.workspaces"
+SHELL_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/drag-to-workspace"
+PID_FILE="$STATE_DIR/hover.pid"
+# The window the drag started on. Captured at press rather than read back at
+# release: focus is not guaranteed to still be on the dragged window by the
+# time the button comes up, and moving the wrong window is worse than doing
+# nothing.
+WINDOW_FILE="$STATE_DIR/window"
+
+# How often the pointer is sampled while dragging, in seconds. Only the
+# highlight depends on this; the drop itself reads the cursor fresh. Fast
+# enough to feel live, slow enough to stay cheap.
+POLL_INTERVAL=0.07
+# A drag that never reports a release (a killed script, a shell restart) must
+# not leave a poller running forever.
+MAX_DRAG_SECONDS=30
+
+debug() {
+  [[ -n ${DRAG_TO_WORKSPACE_DEBUG:-} ]] || return 0
+  printf '%s %s\n' "$(date +%T.%3N)" "$*" >>"${DRAG_TO_WORKSPACE_DEBUG}"
+}
+
+# Talks to the widget. Never fatal: if the shell is not running, or the widget
+# is not in the bar, dragging a window must still behave exactly as before.
+widget() {
+  omarchy-shell "$WIDGET" "$@" 2>/dev/null || true
+}
+
+cursor_position() {
+  hyprctl cursorpos 2>/dev/null | tr -d ' '
+}
+
+# Where the bar is, in the same global coordinates as the cursor. Picking the
+# bar surface that contains the cursor is what makes this work per-monitor
+# rather than assuming one screen at the origin.
+bar_origin_containing() {
+  local x=$1 y=$2
+  hyprctl layers -j 2>/dev/null | jq -r --argjson x "$x" --argjson y "$y" '
+    [ .[].levels[][] | select(.namespace == "omarchy-bar")
+      | select($x >= .x and $x < .x + .w and $y >= .y and $y < .y + .h) ]
+    | if length > 0 then "\(.[0].x) \(.[0].y)" else empty end'
+}
+
+# Global cursor position -> coordinates inside the bar window, which is what
+# the widget hit-tests against. Prints nothing when the cursor is not over a bar.
+# Takes an explicit global x and y instead of reading the pointer when given
+# two arguments, which is how the drop can be exercised from a script.
+cursor_in_bar() {
+  local pos gx gy origin
+  if (($# == 2)); then
+    gx=$1
+    gy=$2
+  else
+    pos=$(cursor_position) || return 1
+    gx=${pos%%,*}
+    gy=${pos##*,}
+  fi
+  [[ $gx =~ ^-?[0-9]+$ && $gy =~ ^-?[0-9]+$ ]] || return 1
+
+  origin=$(bar_origin_containing "$gx" "$gy") || return 1
+  [[ -n $origin ]] || return 1
+
+  printf '%s %s\n' "$((gx - ${origin%% *}))" "$((gy - ${origin##* }))"
+}
+
+# The topmost mapped window under the pointer, which is the one Hyprland is
+# about to drag. Only windows on the workspace actually showing on that monitor
+# count, and focusHistoryID ascending puts the most recently focused -- the one
+# on top where they overlap -- first.
+window_under_cursor() {
+  local pos gx gy
+  pos=$(cursor_position) || return 1
+  gx=${pos%%,*}
+  gy=${pos##*,}
+  [[ $gx =~ ^-?[0-9]+$ && $gy =~ ^-?[0-9]+$ ]] || return 1
+
+  local visible
+  visible=$(hyprctl monitors -j 2>/dev/null | jq -r --argjson x "$gx" --argjson y "$gy" '
+    [ .[] | select($x >= .x and $x < .x + .width and $y >= .y and $y < .y + .height)
+      | .activeWorkspace.id ] | first // empty') || return 1
+  [[ -n $visible ]] || return 1
+
+  hyprctl clients -j 2>/dev/null | jq -r \
+    --argjson x "$gx" --argjson y "$gy" --argjson ws "$visible" '
+    [ .[] | select(.mapped and (.hidden | not)) | select(.workspace.id == $ws)
+      | select($x >= .at[0] and $x < .at[0] + .size[0])
+      | select($y >= .at[1] and $y < .at[1] + .size[1]) ]
+    | sort_by(.focusHistoryID) | first | .address // empty'
+}
+
+stop_hover() {
+  [[ -f $PID_FILE ]] || return 0
+  local pid
+  pid=$(<"$PID_FILE")
+  rm -f "$PID_FILE"
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  kill "$pid" 2>/dev/null || true
+}
+
+# Follows the pointer for as long as the drag lasts so the pill under it stays
+# lit. Only changed positions are sent, so holding still costs nothing.
+hover_loop() {
+  local deadline=$((SECONDS + MAX_DRAG_SECONDS)) last="" here
+  while ((SECONDS < deadline)); do
+    here=$(cursor_in_bar || echo "off")
+    if [[ $here != "$last" ]]; then
+      last=$here
+      if [[ $here == "off" ]]; then
+        widget hover -1 -1
+      else
+        widget hover $here
+      fi
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+cmd_start() {
+  mkdir -p "$STATE_DIR"
+  stop_hover
+  rm -f "$WINDOW_FILE"
+  window_under_cursor >"$WINDOW_FILE" 2>/dev/null || true
+  debug "start: window $(cat "$WINDOW_FILE" 2>/dev/null)"
+  widget dragStart
+  hover_loop &
+  echo $! >"$PID_FILE"
+  debug "start"
+}
+
+cmd_cancel() {
+  stop_hover
+  rm -f "$WINDOW_FILE"
+  widget dragEnd
+  debug "cancel"
+}
+
+cmd_drop() {
+  stop_hover
+  widget dragEnd
+
+  local here zone address follow
+  if ! here=$(cursor_in_bar "$@"); then
+    debug "drop: not over a bar"
+    return 0
+  fi
+
+  zone=$(widget zoneAt $here)
+  zone=${zone//[^0-9]/}
+  if [[ -z $zone ]]; then
+    debug "drop: over the bar at $here but not on a pill"
+    return 0
+  fi
+
+  # Prefer the window noted at press. Falling back to the focused window keeps
+  # a manually invoked drop useful, but an empty address means bail: dispatching
+  # without one would act on whatever happens to be focused instead.
+  address=$(cat "$WINDOW_FILE" 2>/dev/null || true)
+  if [[ -z $address ]]; then
+    address=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty')
+  fi
+  if [[ -z $address ]]; then
+    debug "drop: no window to move"
+    return 0
+  fi
+  rm -f "$WINDOW_FILE"
+
+  follow=$(jq -r --arg id "$WIDGET" '
+    [ .bar.layout[]? // empty | .[]? | select(.id == $id) | .follow ] | first // false
+  ' "$SHELL_JSON" 2>/dev/null || echo false)
+
+  [[ $follow == "true" ]] || follow=false
+
+  # Omarchy configures Hyprland in Lua, so a dispatch is a Lua expression. The
+  # legacy "movetoworkspacesilent 4,address:0x..." string is a parse error here,
+  # not a fallback. Both values are already constrained above, so there is
+  # nothing in them that could escape the quoting.
+  if [[ ! $address =~ ^0x[0-9a-fA-F]+$ ]]; then
+    debug "drop: refusing implausible window address $address"
+    return 0
+  fi
+
+  debug "drop: window $address -> workspace $zone (follow=$follow)"
+  hyprctl dispatch \
+    "hl.dsp.window.move({ workspace = \"$zone\", follow = $follow, window = \"address:$address\" })" \
+    >/dev/null
+}
+
+case "${1:-}" in
+start) cmd_start ;;
+drop)
+  shift
+  cmd_drop "$@"
+  ;;
+cancel) cmd_cancel ;;
+*)
+  cat >&2 <<USAGE
+usage: drag-to-workspace <start|drop|cancel> [x y]
+
+An explicit global x and y may follow "drop" to aim it somewhere other than
+wherever the pointer happens to be.
+
+Driven by Hyprland keybinds, not run by hand. See the README for the three
+bindings this needs, and set DRAG_TO_WORKSPACE_DEBUG=/path/to/log to trace it.
+USAGE
+  exit 2
+  ;;
+esac
