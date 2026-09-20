@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "amorey.workspaces",
+  "name": "Workspaces (drag to drop)",
+  "version": "1.0.0",
+  "author": "amorey",
+  "description": "Workspace switcher you can throw a window onto: hold Super, drag a window over a workspace pill, let go, and the window lands there",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Workspaces (drag to drop)",
+    "description": "Drop-in replacement for omarchy.workspaces. Behaves identically on click, and additionally accepts a window dragged onto it with Super + left mouse.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "left",
+    "defaults": {
+      "follow": false,
+      "highlight": true
+    },
+    "schema": [
+      {
+        "key": "follow",
+        "type": "boolean",
+        "label": "Follow the window to its new workspace after dropping (off = the window moves, you stay put)"
+      },
+      {
+        "key": "highlight",
+        "type": "boolean",
+        "label": "Light up the workspace pills while a window is being dragged"
+      }
+    ]
+  }
+}
