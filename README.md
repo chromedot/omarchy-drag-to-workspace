@@ -28,7 +28,7 @@ a way to get a window somewhere without reaching for
 Copy the plugin into place and turn it on:
 
 ```bash
-git clone https://github.com/amorey/omarchy-drag-to-workspace
+git clone https://github.com/chromedot/omarchy-drag-to-workspace
 mkdir -p ~/.config/omarchy/plugins/amorey.workspaces
 cp omarchy-drag-to-workspace/{manifest.json,BarWidget.qml,drag-to-workspace} \
    ~/.config/omarchy/plugins/amorey.workspaces/
@@ -145,7 +145,7 @@ explicit global coordinates:
 
 ## Related
 
-- [omarchy-config](https://github.com/amorey/omarchy-config) — wires this into
+- [omarchy-config](https://github.com/chromedot/omarchy-config) — wires this into
   my own setup, and is where the Hyprland side of it is kept.
 
 ## Licence
